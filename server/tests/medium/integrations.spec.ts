@@ -1,16 +1,24 @@
 import { DocumentsService } from '#src/services/documents.service';
+import { ConnectionsService } from '#src/services/connections.service';
+import { makeAppRuntime } from '#src/layers';
+import { validateConfig } from '#src/config/index';
+import { packageRoot } from '#src/config/load';
+import { AccountsService } from '#src/services/auth.service';
+import { SessionsService } from '#src/services/browser-session.service';
+import { World } from '#src/world/state';
 import { responseStatus, inputValue } from '#tests/support/html';
-import type { createGameApp } from '#src/http/app';
+import { createGameApp } from '#src/http/app';
 import { createCdn } from '#src/node/network/cdn';
 import { DeliveryRefusedError } from '#src/errors';
 import { UploadsService } from '#src/services/uploads.service';
 import { ActivitySchema } from '#src/protocol/generated/activity_pb';
 import { FeatureRequestSchema, FeatureResponseSchema } from '#src/protocol/generated/variants_pb';
 import { runtimeFixture } from '#tests/support/runtime';
-import { mediumWeb } from '#tests/medium/support';
+import { mediumFixture, mediumWeb } from '#tests/medium/support';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import type { TestContext } from 'node:test';
 import { test } from 'node:test';
@@ -425,4 +433,260 @@ await test('Strava authorization only completes for the web session that started
     f.effects.runSync(DocumentsService.use((service) => service.text(user.player_id, 'strava_token.txt'))),
     '55\nsecret\na\nr\n9000000000\n',
   );
+});
+
+await test('Zwift Click auth skips upstream when disabled or missing credentials and logs when enabled without credentials', async (t) => {
+  const f = await mediumFixture(t);
+  const challenge = Uint8Array.from({ length: 82 }, (_, index) => index + 1);
+
+  const unauthenticated = await f.app.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge,
+  });
+  assert.equal(unauthenticated.status, 401);
+
+  const disabled = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge,
+  });
+  assert.equal(disabled.status, 204);
+
+  f.settings.save(f.rider.player_id, { 'devices.zwiftClick.enabled': true });
+  const missingCredentials = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge,
+  });
+  assert.equal(missingCredentials.status, 204);
+  assert.ok(f.world.lifecycle.log.recentEntries().some((entry) => entry.includes('click.auth_skipped')));
+});
+
+await test('Zwift Click auth normalizes Content-Type, reuses OIDC tokens, caches 204 and 200 responses, and retries once on 401', async (t) => {
+  const f = await mediumFixture(t);
+  f.settings.save(f.rider.player_id, { 'devices.zwiftClick.enabled': true });
+  f.effects.runSync(
+    ConnectionsService.use((service) =>
+      service.save(f.rider.player_id, 'zwift', ['rider@example.test', 'super-secret']),
+    ),
+  );
+
+  const challenge82 = Uint8Array.from({ length: 82 }, (_, index) => (index + 1) & 0xff);
+  const challenge100 = Uint8Array.from({ length: 100 }, (_, index) => (index + 10) & 0xff);
+  const challenge102 = Uint8Array.from({ length: 102 }, (_, index) => (index + 20) & 0xff);
+  const signed23 = Uint8Array.from({ length: 23 }, (_, index) => (index === 0 ? 0x0a : index === 1 ? 0x15 : index));
+
+  let tokenCalls = 0;
+  let dLockCalls = 0;
+  const dLockHeaders: Array<{ auth: string | null; contentType: string | null; accept: string | null }> = [];
+  let rejectFirstChallenge102 = true;
+
+  t.mock.method(globalThis, 'fetch', async (input: URL | string, init?: RequestInit) => {
+    const url = String(input);
+
+    if (url.endsWith('/protocol/openid-connect/token')) {
+      tokenCalls++;
+      assert.ok(init?.body instanceof URLSearchParams);
+      assert.equal(init.body.get('client_id'), 'Zwift Game Client');
+
+      if (tokenCalls === 1) {
+        assert.equal(init.body.get('grant_type'), 'password');
+
+        return Response.json({ access_token: 'tok-1', refresh_token: 'ref-1', expires_in: 600 });
+      }
+      assert.equal(init.body.get('grant_type'), 'refresh_token');
+      assert.equal(init.body.get('refresh_token'), 'ref-1');
+
+      return Response.json({ access_token: 'tok-2', refresh_token: 'ref-2', expires_in: 600 });
+    }
+
+    if (url.endsWith('/api/d-lock-service/device/authenticate')) {
+      dLockCalls++;
+      const headers = new Headers(init?.headers);
+      dLockHeaders.push({
+        auth: headers.get('Authorization'),
+        contentType: headers.get('Content-Type'),
+        accept: headers.get('Accept'),
+      });
+      const body = new Uint8Array(await new Response(init?.body).arrayBuffer());
+
+      if (body.length === 82) {
+        return new Response(null, { status: 204 });
+      }
+
+      if (body.length === 100) {
+        return new Response(signed23, { status: 200, headers: { 'Content-Type': 'application/protobuf' } });
+      }
+
+      if (body.length === 102) {
+        if (rejectFirstChallenge102) {
+          rejectFirstChallenge102 = false;
+
+          return new Response(null, { status: 401 });
+        }
+
+        return new Response(signed23, { status: 200, headers: { 'Content-Type': 'application/protobuf' } });
+      }
+    }
+
+    throw new Error(`Unexpected URL ${url}`);
+  });
+
+  // 1. 82-byte challenge -> 204, normalizes Content-Type from application/x-protobuf-lite.
+  const first = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-protobuf-lite; version=2.0', Accept: '*/*' },
+    body: challenge82,
+  });
+  assert.equal(first.status, 204);
+  const firstBody = await first.arrayBuffer();
+  assert.equal(firstBody.byteLength, 0);
+
+  // 2. 100-byte challenge -> 200 with 23 bytes, reuses cached token (still 1 token call).
+  const second = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-protobuf-lite; version=2.0' },
+    body: challenge100,
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('Content-Type'), 'application/protobuf');
+  assert.deepEqual(new Uint8Array(await second.arrayBuffer()), signed23);
+  assert.equal(tokenCalls, 1);
+  assert.equal(dLockCalls, 2);
+
+  // 3. Repeat identical 100-byte and 82-byte challenges -> cache hit, 0 extra HTTP requests.
+  const cached200 = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge100,
+  });
+  assert.equal(cached200.status, 200);
+  assert.deepEqual(new Uint8Array(await cached200.arrayBuffer()), signed23);
+  const cached204 = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge82,
+  });
+  assert.equal(cached204.status, 204);
+  assert.equal(tokenCalls, 1);
+  assert.equal(dLockCalls, 2);
+
+  // 4. 102-byte challenge hits 401 -> refreshes once via refresh_token and retries with tok-2.
+  const retried = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge102,
+  });
+  assert.equal(retried.status, 200);
+  assert.deepEqual(new Uint8Array(await retried.arrayBuffer()), signed23);
+  assert.equal(tokenCalls, 2);
+  assert.equal(dLockCalls, 4);
+
+  for (const header of dLockHeaders) {
+    assert.equal(header.contentType, 'application/protobuf');
+    assert.equal(header.accept, 'application/protobuf');
+  }
+  assert.equal(dLockHeaders[0]?.auth, 'Bearer tok-1');
+  assert.equal(dLockHeaders[2]?.auth, 'Bearer tok-1');
+  assert.equal(dLockHeaders[3]?.auth, 'Bearer tok-2');
+});
+
+await test('Zwift Click auth logs upstream failures without leaking secrets and does not cache errors', async (t) => {
+  const f = await mediumFixture(t);
+  f.settings.save(f.rider.player_id, { 'devices.zwiftClick.enabled': true });
+  f.effects.runSync(
+    ConnectionsService.use((service) =>
+      service.save(f.rider.player_id, 'zwift', ['rider@example.test', 'super-secret-password']),
+    ),
+  );
+
+  const challenge = Uint8Array.from({ length: 100 }, (_, index) => index + 3);
+  let upstreamCalls = 0;
+
+  t.mock.method(globalThis, 'fetch', (input: URL | string) => {
+    const url = String(input);
+
+    if (url.endsWith('/protocol/openid-connect/token')) {
+      return Promise.resolve(
+        Response.json({ access_token: 'tok-secret-value', refresh_token: 'ref-1', expires_in: 600 }),
+      );
+    }
+    upstreamCalls++;
+
+    return Promise.resolve(new Response('upstream error', { status: upstreamCalls === 1 ? 500 : 200 }));
+  });
+
+  const failed = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge,
+  });
+  assert.equal(failed.status, 204);
+
+  const entries = f.world.lifecycle.log.recentEntries();
+  const warning = entries.find((entry) => entry.includes('click.auth_failed'));
+  assert.ok(warning);
+  assert.doesNotMatch(warning, /super-secret-password|tok-secret-value/);
+
+  // Because the 500 was not cached, a subsequent retry hits upstream again.
+  const retried = await f.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    body: challenge,
+  });
+  assert.equal(retried.status, 200);
+  assert.equal(upstreamCalls, 2);
+});
+
+await test('Zwift Click auth uses server-level integrations.zwift.refreshToken when rider has no personal Zwift credentials', async (t) => {
+  const root = mkdtempSync(resolve(tmpdir(), 'zluggish-click-fallback-'));
+  const storage = resolve(root, 'storage');
+  const accounts = AccountsService.open(storage);
+  const sessions = SessionsService.open(accounts);
+  const config = validateConfig({
+    storageDir: storage,
+    integrations: { zwift: { refreshToken: 'server-refresh-token', clientId: 'Game_Launcher' } },
+  });
+  const tokens = Schema.decodeUnknownSync(
+    Schema.Struct({ access: Schema.String, refresh: Schema.String, id: Schema.String }),
+  )(JSON.parse(readFileSync(resolve(packageRoot(), '../assets/tokens.json'), 'utf8')));
+  const context = {
+    accounts,
+    sessions,
+    profiles: accounts.repositories.profileRepository,
+    settings: accounts.repositories.settingsRepository,
+    world: new World(),
+    config,
+    assets: resolve(packageRoot(), '../assets'),
+    tokens,
+  };
+  const effects = makeAppRuntime(context);
+  const app = createGameApp({ gameInfo: '{}', gameInfoHash: '0', variants: '{}' }, Object.assign(context, { effects }));
+  t.after(async () => {
+    await effects.dispose();
+    accounts.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const rider = await accounts.create('Fallback Rider', 'test-password');
+  accounts.repositories.settingsRepository.save(rider.player_id, { 'devices.zwiftClick.enabled': true });
+  const signed23 = Uint8Array.from({ length: 23 }, () => 0x0a);
+
+  t.mock.method(globalThis, 'fetch', (_input: URL | string, init?: RequestInit) => {
+    const url = String(_input);
+
+    if (url.endsWith('/protocol/openid-connect/token')) {
+      assert.ok(init?.body instanceof URLSearchParams);
+      assert.equal(init.body.get('grant_type'), 'refresh_token');
+      assert.equal(init.body.get('client_id'), 'Game_Launcher');
+      assert.equal(init.body.get('refresh_token'), 'server-refresh-token');
+
+      return Promise.resolve(Response.json({ access_token: 'fallback-access', expires_in: 600 }));
+    }
+
+    return Promise.resolve(
+      new Response(signed23, { status: 200, headers: { 'Content-Type': 'application/protobuf' } }),
+    );
+  });
+
+  const response = await app.request('/api/d-lock-service/device/authenticate', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${sessions.tokens(rider, tokens).access_token}` },
+    body: Uint8Array.from({ length: 100 }, () => 1),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), signed23);
 });

@@ -38,11 +38,19 @@ const make = Effect.gen(function* () {
   });
 
   const save = Effect.fn('ConnectionsService.save')(function* (...args: Parameters<Connections['save']>) {
-    return repositories.connectionsRepository.save(...args);
+    repositories.connectionsRepository.save(...args);
+
+    if (args[1] === 'zwift') {
+      repositories.zwiftRepository.invalidate(args[0]);
+    }
   });
 
   const remove = Effect.fn('ConnectionsService.remove')(function* (...args: Parameters<Connections['remove']>) {
     repositories.connectionsRepository.remove(...args);
+
+    if (args[1] === 'zwift') {
+      repositories.zwiftRepository.invalidate(args[0]);
+    }
     yield* uploadsService.revoke(args[0]);
   });
 

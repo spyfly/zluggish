@@ -258,7 +258,10 @@ export function webProfileRoutes(app: Hono<WebEnv>, runtime: HttpRuntime) {
         throw new ApplicationError({ status: 400, message: t('web_profile_credentials_required') });
       }
 
-      if (!username && !(yield* connectionsService.has(user.player_id, 'zwift')) && (input.upload || input.click)) {
+      const hasRiderCredentials = yield* connectionsService.has(user.player_id, 'zwift');
+      const hasServerFallback = Boolean(runtime.config.integrations.zwift.refreshToken.trim());
+
+      if (!username && !hasRiderCredentials && (input.upload || (input.click && !hasServerFallback))) {
         throw new ApplicationError({
           status: 400,
           message: t('web_profile_credentials_required_for_uploads'),

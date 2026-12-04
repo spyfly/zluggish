@@ -3,7 +3,12 @@ import type { ImportFiles } from '#src/dtos/profile-import.dto';
 import { EconomyConfigSchema, LoginRequestSchema, LoginResponseSchema } from '#src/protocol/generated/login_pb';
 import { CryptoRepository } from '#src/repositories/crypto.repository';
 import { LoggingRepository } from '#src/repositories/logging.repository';
-import { ZwiftRepository, officialRelay } from '#src/repositories/zwift.repository';
+import {
+  ZwiftRepository,
+  officialGameClientId,
+  officialLogoutUrl,
+  officialRelay,
+} from '#src/repositories/zwift.repository';
 import { create, fromBinary, toBinary, toJsonString } from '@bufbuild/protobuf';
 
 /** Download into memory only; the browser must review and publish through ImportsService. */
@@ -13,6 +18,7 @@ export class ProfileDownloadRepository {
 
   async downloadOfficialData(username: string, password: string, profile: boolean, achievements: boolean) {
     const signal = AbortSignal.timeout(30_000);
+    const source = ZwiftRepository.parseAuthSource(username, password);
     const tokens = await new ZwiftRepository().officialTokens(username, password, signal);
     const files: ImportFiles = {};
 
@@ -63,11 +69,11 @@ export class ProfileDownloadRepository {
 
       return files;
     } finally {
-      if (tokens.refresh_token) {
+      if (tokens.refresh_token && source.kind === 'password') {
         try {
-          await fetch('https://secure.zwift.com/auth/realms/zwift/tokens/logout', {
+          await fetch(officialLogoutUrl, {
             method: 'POST',
-            body: new URLSearchParams({ client_id: 'Zwift_Mobile_Link', refresh_token: tokens.refresh_token }),
+            body: new URLSearchParams({ client_id: officialGameClientId, refresh_token: tokens.refresh_token }),
             signal: AbortSignal.timeout(5000),
           });
         } catch {

@@ -213,7 +213,7 @@ for (const choice of ['profile', 'achievements', 'both']) {
       calls.push(path);
       await Promise.resolve();
 
-      if (path.endsWith('/access/codes')) {
+      if (path.endsWith('/protocol/openid-connect/token')) {
         assert.ok(init?.body instanceof URLSearchParams);
         assert.equal(init.body.get('username'), 'official@example.test');
         assert.equal(init.body.get('password'), 'medium-secret');
@@ -221,7 +221,7 @@ for (const choice of ['profile', 'achievements', 'both']) {
         return Response.json({ access_token: 'official-token', refresh_token: 'official-refresh' });
       }
 
-      if (path.endsWith('/tokens/logout')) {
+      if (path.endsWith('/protocol/openid-connect/logout')) {
         return new Response(null, { status: 204 });
       }
       assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer official-token');
@@ -285,7 +285,7 @@ for (const choice of ['profile', 'achievements', 'both']) {
     );
     assert.equal(calls.includes('/api/profiles/me'), choice !== 'achievements');
     assert.equal(calls.includes('/api/achievement/loadPlayerAchievements'), choice !== 'profile');
-    assert.equal(calls.at(-1), '/auth/realms/zwift/tokens/logout');
+    assert.equal(calls.at(-1), '/auth/realms/zwift/protocol/openid-connect/logout');
 
     if (choice !== 'achievements') {
       assert.equal(f.profiles.get(f.rider.player_id).totalXp, 500);
@@ -340,13 +340,13 @@ for (const failure of ['login', 'profile', 'invalid profile']) {
       const path = new URL(String(input)).pathname;
       calls.push(path);
 
-      if (path.endsWith('/tokens/logout')) {
+      if (path.endsWith('/protocol/openid-connect/logout')) {
         loggedOut = true;
 
         return Promise.resolve(new Response(null, { status: 204 }));
       }
 
-      if (path.endsWith('/access/codes')) {
+      if (path.endsWith('/protocol/openid-connect/token')) {
         return Promise.resolve(
           failure === 'login'
             ? new Response(null, { status: 401 })
@@ -384,13 +384,13 @@ for (const failure of ['login', 'profile', 'invalid profile']) {
     );
     assert.equal(loggedOut, failure !== 'login');
     assert.deepEqual(calls, [
-      '/auth/realms/zwift/tokens/access/codes',
+      '/auth/realms/zwift/protocol/openid-connect/token',
       ...(failure === 'login'
         ? []
         : [
             '/api/profiles/me',
             ...(failure === 'invalid profile' ? ['/api/users/login'] : []),
-            '/auth/realms/zwift/tokens/logout',
+            '/auth/realms/zwift/protocol/openid-connect/logout',
           ]),
     ]);
     const pending = await web.request('/api/me/import');

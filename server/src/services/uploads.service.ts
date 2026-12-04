@@ -221,6 +221,8 @@ const make = Effect.gen(function* () {
 
       if (file === 'garth/oauth1_token.json') {
         repositories.riderDocuments.remove(player, 'garth/oauth2_token.json');
+      } else if (file === 'zwift_credentials.bin') {
+        repositories.zwiftRepository.invalidate(player);
       }
       revoke(player);
     });
@@ -532,7 +534,7 @@ const make = Effect.gen(function* () {
     let token: string;
 
     try {
-      token = await repositories.zwiftRepository.officialLogin(credentials[0], credentials[1]);
+      token = await repositories.zwiftRepository.officialLogin(credentials[0], credentials[1], { playerId: player });
     } catch {
       throw new DeliveryRefusedError({ code: 'zwift_login' });
     }

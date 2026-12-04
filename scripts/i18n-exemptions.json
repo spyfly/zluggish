@@ -498,5 +498,10 @@
     "file": "server/src/repositories/app-release.repository.ts",
     "value": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "reason": "HTTP Accept header for release downloads."
+  },
+  {
+    "file": "server/src/repositories/zwift.repository.ts",
+    "value": "Zwift Game Client",
+    "reason": "Protocol, generated script syntax, or external format identifier; must remain literal."
   }
 ]

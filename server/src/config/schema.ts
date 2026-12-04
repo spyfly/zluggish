@@ -171,6 +171,10 @@ export const configSchema = Schema.Struct({
       // the rider's current cycling FTP from Garmin's biometric service instead.
       ftp: Schema.optional(PositiveInt),
     }),
+    zwift: section({
+      refreshToken: text(''),
+      clientId: text(''),
+    }),
     discord: section({
       enabled: flag(false),
       credentialsFile: optionalPath.pipe(withDefault('')),

@@ -9,6 +9,13 @@ import type { ZwiftRepository } from '#src/repositories/zwift.repository';
 import type { ProfileDownloadRepository } from '#src/repositories/profile-download.repository';
 import type { StravaRepository } from '#src/repositories/strava.repository';
 
+type CachedChallenge =
+  | { readonly status: 204 }
+  | { readonly status: 200; readonly body: Uint8Array; readonly contentType: string };
+
+const dLockTimeoutMs = 10_000;
+const dLockCacheLimit = 1024;
+
 type GarminAttempt = {
   identity: string;
   expires: number;
@@ -21,6 +28,7 @@ const make = Effect.gen(function* () {
   const repositories = context.accounts.repositories;
 
   const garminAttempts = new Map<string, GarminAttempt>();
+  const dLockChallengeCache = new Map<string, CachedChallenge>();
 
   /** Session-keyed authorization: login -> mfa -> verifying -> committed/removed.
   A replacement attempt fences both old callbacks and token-file publication.
@@ -194,6 +202,101 @@ const make = Effect.gen(function* () {
     return yield* Effect.promise(() => repositories.zwiftRepository.officialLogin(...args));
   });
 
+  const authenticateDevice = Effect.fn('IntegrationsService.authenticateDevice')(function* (
+    playerId: number,
+    credentials: readonly [string, string],
+    challenge: Uint8Array,
+  ) {
+    const log = context.world.lifecycle.log;
+    const cacheKey = challenge.length > 0 ? repositories.cryptoRepository.sha256(challenge) : null;
+
+    if (cacheKey) {
+      const cached = dLockChallengeCache.get(cacheKey);
+
+      if (cached) {
+        dLockChallengeCache.delete(cacheKey);
+        dLockChallengeCache.set(cacheKey, cached);
+        log.info('click.auth_cached', 'Served Zwift Click challenge from cache', {
+          playerId,
+          challengeBytes: challenge.length,
+          status: cached.status,
+          responseBytes: cached.status === 200 ? cached.body.length : 0,
+        });
+
+        return cached;
+      }
+    }
+
+    return yield* Effect.promise(async () => {
+      const sendChallenge = async (forceRefresh: boolean) => {
+        const token = await repositories.zwiftRepository.officialLogin(credentials[0], credentials[1], {
+          playerId,
+          forceRefresh,
+          signal: AbortSignal.timeout(dLockTimeoutMs),
+        });
+
+        return fetch(`${officialRelay}/api/d-lock-service/device/authenticate`, {
+          method: 'POST',
+          headers: {
+            ...repositories.zwiftRepository.officialHeaders(token),
+            'Content-Type': 'application/protobuf',
+            Accept: 'application/protobuf',
+          },
+          body: Buffer.from(challenge),
+          signal: AbortSignal.timeout(dLockTimeoutMs),
+        });
+      };
+
+      let response = await sendChallenge(false);
+
+      if (response.status === 401) {
+        await response.body?.cancel();
+        response = await sendChallenge(true);
+      }
+
+      if (!response.ok) {
+        await response.body?.cancel();
+        log.warn('click.auth_failed', 'Zwift Click upstream authentication failed', {
+          playerId,
+          challengeBytes: challenge.length,
+          status: response.status,
+        });
+
+        return { status: 204 } satisfies CachedChallenge;
+      }
+
+      const responseBytes = new Uint8Array(await response.arrayBuffer());
+      const result: CachedChallenge =
+        responseBytes.length > 0
+          ? {
+              status: 200,
+              body: responseBytes,
+              contentType: response.headers.get('Content-Type') ?? 'application/protobuf',
+            }
+          : { status: 204 };
+
+      if (cacheKey) {
+        if (dLockChallengeCache.size >= dLockCacheLimit) {
+          const oldest = dLockChallengeCache.keys().next().value;
+
+          if (oldest !== undefined) {
+            dLockChallengeCache.delete(oldest);
+          }
+        }
+        dLockChallengeCache.set(cacheKey, result);
+      }
+
+      log.info('click.authenticated', 'Processed Zwift Click authentication challenge', {
+        playerId,
+        challengeBytes: challenge.length,
+        status: result.status,
+        responseBytes: result.status === 200 ? result.body.length : 0,
+      });
+
+      return result;
+    });
+  });
+
   return {
     authorizeGarminSession,
     authorizeStravaSession,
@@ -204,6 +307,7 @@ const make = Effect.gen(function* () {
     checkSession,
     officialHeaders,
     officialLogin,
+    authenticateDevice,
     officialRelay,
   };
 });

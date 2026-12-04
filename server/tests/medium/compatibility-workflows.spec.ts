@@ -128,11 +128,11 @@ await test('Zwift connection encrypts secrets and official downloads stage a rid
     const url = String(input);
     calls.push(url);
 
-    if (url.endsWith('/access/codes')) {
+    if (url.endsWith('/protocol/openid-connect/token')) {
       return Promise.resolve(Response.json({ access_token: 'test-token', refresh_token: 'refresh' }));
     }
 
-    if (url.endsWith('/tokens/logout')) {
+    if (url.endsWith('/protocol/openid-connect/logout')) {
       return Promise.resolve(new Response(null, { status: 204 }));
     }
     assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-token');
@@ -174,7 +174,7 @@ await test('Zwift connection encrypts secrets and official downloads stage a rid
   assert.equal(f.profiles.get(user.player_id).id, BigInt(user.player_id));
   assert.equal(f.profiles.get(user.player_id).firstName, 'Official');
   assert.equal(f.accounts.get(user.player_id)?.official_player_id, '999');
-  assert.ok(calls.some((url) => url.endsWith('/tokens/logout')));
+  assert.ok(calls.some((url) => url.endsWith('/protocol/openid-connect/logout')));
   t.mock.method(globalThis, 'fetch', () => Promise.resolve(new Response(null, { status: 503 })));
   const failed = await web.request('/api/me/zwift/import', 'POST', { profile: true, achievements: false });
   assert.equal(failed.status, 400);
